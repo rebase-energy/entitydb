@@ -17,26 +17,39 @@ A model file looks like this::
 
     from __future__ import annotations
 
-    from entitydb.datamodel import Geometry, field, parts, record_type, total
+    from entitydb.datamodel import Geometry, TimeSeries, field, parts, record_type, timeseries, total
 
 
-    @record_type("wind-farms", singular="Wind farm", plural="Wind farms", icon="🌬️")
+    @record_type(icon="🌬️")
     class WindFarm:
-        capacity_mw: float | None = field("Capacity (MW)", unit="MW", quantity="power_capacity")
-        location: Geometry | None = field("Location")
-        turbines: list[WindTurbine] = parts("Turbines")
-        turbines_capacity_kw: float = total("turbines.capacity_kw")
+        capacity: float | None = field(unit="MW", quantity="power_capacity")
+        location: Geometry | None = field()
+        turbines: list[WindTurbine] = parts()
+        turbines_capacity: float = total("turbines.capacity")
+        power: TimeSeries = timeseries(unit="MW")
 
-An attribute's name is its slug, its annotation its type (``| None`` unless a value is
+        def capacity_factor(self, mean_power: float) -> float:
+            return mean_power / self.capacity
+
+A class is a record type, and each is an ordinary dataclass a program can import and
+use. Its name gives the type's slug, singular and plural (``wind-farms``, "Wind farm",
+"Wind farms"), and a field's name its slug and title ("Capacity"); any of them is
+written out only where it differs. Every record has an ``id`` and a ``name`` beside
+what is declared. An annotation is the field's type (``| None`` unless a value is
 required), and the helper it is assigned says what it is: a value (``field``,
 ``select``), a link (``link``, ``links``: a record that stands on its own; ``part``,
 ``parts``: one that belongs to this one and is deleted with it), the two ends of a
-connecting type (``between``) or a computed total (``total``).
+connecting type (``between``), a computed total (``total``) or a time series every
+record is expected to have (``timeseries``).
 
 A number says what it is measured in (``unit``, as pint writes it), which numbers of
 other types are the same thing (``quantity``) and whether it is one of the two that
 place the record on a map (``role``). A field of a kind its annotation cannot say
 (an amount of money, a status, a formula) names it with ``type=``.
+
+A type may extend a standard one, ``class WindTurbine(edm.WindTurbine)``: it has the
+standard type's fields and adds its own, and cannot change the ones it was given. A
+class may have methods; they are the program's, and no part of the model.
 
 Nothing here knows a domain, and nothing beyond the standard library is imported.
 """
@@ -76,34 +89,66 @@ class DataModelError(ValueError):
     """A model file that cannot be read as a data model, with what is wrong and where."""
 
 
+# ---- Names a declaration may leave out -----------------------------------------------------------------------------
+#
+# A type and a field say their names once, as Python names. What a reader sees (a
+# title, a singular and a plural) and the slug follow from those unless said.
+
+
+def _words(class_name: str) -> list[str]:
+    return re.findall(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z0-9]+|[A-Z]+", class_name) or [class_name]
+
+
+def default_names(class_name: str) -> tuple[str, str, str]:
+    """A type's slug, singular and plural from its class name: ``WindTurbine`` is
+    ``wind-turbines``, "Wind turbine" and "Wind turbines"; an acronym keeps its capitals."""
+    words = _words(class_name)
+    said = [words[0], *(w if len(w) > 1 and w.isupper() else w.lower() for w in words[1:])]
+    singular = " ".join(said)
+    return "-".join(w.lower() for w in words) + "s", singular, f"{singular}s"
+
+
+def default_title(name: str) -> str:
+    """A field's title from its Python name: ``hub_height`` is "Hub height"."""
+    return name.replace("_", " ").strip().capitalize() or name
+
+
+# Every record has these two beside the fields its type declares.
+ENVELOPE = ("id", "name")
+
+
 # ---- Declaring a model -------------------------------------------------------------------------------------------
 
 
 def record_type(
-    slug: str,
+    slug: Any = None,
     *,
-    singular: str,
-    plural: str,
+    singular: str | None = None,
+    plural: str | None = None,
     icon: str | None = None,
     description: str | None = None,
     standard: str | None = None,
     template_version: int | None = None,
     active: bool = True,
-) -> typing.Callable[[type], type]:
-    """Declare a class as a record type. ``slug`` is the type's name in URLs and in the API.
+) -> Any:
+    """Declare a class as a record type: ``@record_type`` on its own, or with what differs
+    from the defaults. ``slug`` is the type's name in URLs and in the API.
 
-    ``standard`` names the template a type was first copied from, where the store
-    keeps such a thing; a type of one's own says nothing.
+    The slug, singular and plural follow from the class name (``WindTurbine``:
+    ``wind-turbines``, "Wind turbine", "Wind turbines"). Every record has an ``id`` and
+    a ``name`` beside the fields declared. ``standard`` names the template a type was
+    first copied from, where the store keeps such a thing.
     """
 
     def decorate(cls: type) -> type:
+        default_slug, default_singular, default_plural = default_names(cls.__name__)
         setattr(
             cls,
             _TYPE,
             {
-                "name": slug,
-                "singular": singular,
-                "plural": plural,
+                "name": slug if isinstance(slug, str) else default_slug,
+                "singular": singular or default_singular,
+                "plural": plural or default_plural,
                 "description": description,
                 "icon": icon,
                 "kind": "standard" if standard else "custom",
@@ -112,9 +157,18 @@ def record_type(
                 "active": active,
             },
         )
+        annotations = dict(cls.__dict__.get("__annotations__", {}))
+        for key, annotation in (("name", "str | None"), ("id", "UUID | None")):
+            if key not in annotations and not hasattr(cls, key):
+                annotations = {key: annotation, **annotations}
+                setattr(cls, key, None)
+        cls.__annotations__ = annotations
         # Keyword-only, so a field with a default may come before one without.
         return dataclasses.dataclass(kw_only=True)(cls)
 
+    if isinstance(slug, type):  # used bare: @record_type
+        cls, slug = slug, None
+        return decorate(cls)
     return decorate
 
 
@@ -126,7 +180,7 @@ def _declare(kind: str, title: str | None, *, default: Any = None, factory: Any 
 
 
 def field(
-    title: str,
+    title: str | None = None,
     *,
     type: str | None = None,  # noqa: A002 - the model's own word for it
     unit: str | None = None,
@@ -179,9 +233,9 @@ def field(
 
 
 def select(
-    title: str,
-    options: list[str] | None,
-    *,
+    *said: Any,
+    title: str | None = None,
+    options: list[str] | None = None,
     colours: dict[str, str] | None = None,
     fallback: str | None = None,
     description: str | None = None,
@@ -189,7 +243,12 @@ def select(
     inherit: bool = False,
     slug: str | None = None,
 ) -> Any:
-    """One of a fixed list of options. ``colours`` gives an option the colour it is shown in."""
+    """One of a fixed list of options: ``select(["a", "b"])``, or ``select("Title", ["a", "b"])``
+    when the title is not the field's name. ``colours`` gives an option the colour it is shown in."""
+    if len(said) == 2:
+        title, options = said
+    elif len(said) == 1:
+        title, options = (said[0], options) if isinstance(said[0], str) else (title, said[0])
     return _declare(
         "select",
         title,
@@ -205,7 +264,7 @@ def select(
 
 def _link(kind: str, relation: str, many: bool) -> typing.Callable[..., Any]:
     def declare(
-        title: str,
+        title: str | None = None,
         *,
         fallback: str | None = None,
         description: str | None = None,
@@ -240,7 +299,7 @@ parts.__doc__ = "The records that belong to this one and are deleted with it."
 
 
 def between(
-    title: str,
+    title: str | None = None,
     *,
     directed: bool = False,
     ends: tuple[str, str] | None = None,
@@ -270,6 +329,33 @@ def total(sum: str) -> Any:  # noqa: A002 - the model's own word for it
     return dataclasses.field(default=0.0, init=False, metadata={_SPEC: {"kind": "total", "sum": sum}})
 
 
+def timeseries(
+    title: str | None = None,
+    *,
+    unit: str | None = None,
+    description: str | None = None,
+    slug: str | None = None,
+) -> Any:
+    """A time series every record of the type is expected to have: a farm's power.
+
+    Annotated ``TimeSeries``. ``unit`` is what its values are measured in.
+    """
+    return dataclasses.field(
+        default=None,
+        metadata={_SPEC: {"kind": "series", "title": title, "unit": unit, "description": description, "slug": slug}},
+    )
+
+
+def __getattr__(name: str) -> Any:
+    # The class a model file annotates a time series with is timedatamodel's own,
+    # fetched when asked for: reading a model file needs nothing but the standard library.
+    if name == "TimeSeries":
+        from timedatamodel import TimeSeries
+
+        return TimeSeries
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 # ---- Reading a model file ----------------------------------------------------------------------------------------
 #
 # A model file is read, never run. It is parsed and only what a model is made of is
@@ -291,14 +377,15 @@ _VALUE_TYPES = {
 _NUMBER_KEYWORDS = ("unit", "quantity", "role")
 # What a field of a kind named with `type=` may carry, beside what every field may.
 _KIND_KEYWORDS = ("currency", "options", "colours", "targets", "via", "expression", "result")
-_HELPERS = ("field", "select", "link", "links", "part", "parts", "between", "total")
+_HELPERS = ("field", "select", "link", "links", "part", "parts", "between", "total", "timeseries")
 _HELPER_POSITIONAL = {"select": ("title", "options"), "total": ("sum",)}
 _HELPER_KEYWORDS = {
     "field": {"type", *_NUMBER_KEYWORDS, *_KIND_KEYWORDS, "fallback", "description", "locked", "inherit", "slug"},
-    "select": {"colours", "fallback", "description", "locked", "inherit", "slug"},
+    "select": {"title", "options", "colours", "fallback", "description", "locked", "inherit", "slug"},
     "link": {"fallback", "description", "locked", "targets", "slug"},
     "between": {"directed", "ends", "description", "locked", "targets", "slug"},
     "total": set(),
+    "timeseries": {"unit", "description", "slug"},
 }
 _TYPE_KEYWORDS = {"singular", "plural", "icon", "description", "standard", "template_version", "active"}
 
@@ -335,8 +422,11 @@ def _attribute(**given: Any) -> dict[str, Any]:
 class _Reader:
     """One model file being read: its source, and where in it a complaint points."""
 
-    def __init__(self, source: str, filename: str) -> None:
+    def __init__(self, source: str, filename: str, standard: StandardTypes | None = None) -> None:
         self.filename = filename
+        self.standard = standard
+        # Every other name the file imports, as (module, name): where a base class comes from.
+        self.imported: dict[str, tuple[str, str | None]] = {}
         try:
             self.tree = ast.parse(source, filename=filename)
         except SyntaxError as exc:
@@ -348,10 +438,15 @@ class _Reader:
             if isinstance(node, ast.ImportFrom) and node.module in _MODULES:
                 for alias in node.names:
                     self.helpers[alias.asname or alias.name] = alias.name
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                for alias in node.names:
+                    self.imported[alias.asname or alias.name] = (node.module, alias.name)
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name in _MODULES and alias.asname:
                         self.modules.add(alias.asname)
+                    else:
+                        self.imported[alias.asname or alias.name.split(".")[0]] = (alias.name, None)
 
     def fail(self, node: ast.AST, message: str) -> typing.NoReturn:
         raise DataModelError(f"{self.filename}:{getattr(node, 'lineno', '?')}: {message}")
@@ -435,20 +530,36 @@ class _Reader:
         if not isinstance(call, ast.Call) or helper not in _HELPERS:
             self.fail(
                 stmt,
-                f"{where}: assign field(), select(), link(), links(), part(), parts(), between() or total(), "
-                f"imported from {MODULE}",
+                f"{where}: assign field(), select(), link(), links(), part(), parts(), between(), total() "
+                f"or timeseries(), imported from {MODULE}",
             )
         positional, keywords = self.arguments(call, where)
         names = _HELPER_POSITIONAL.get(helper, ("title",))
         if len(positional) > len(names):
             self.fail(call, f"{where}: {helper}() takes {', '.join(names)} and keywords")
+        if helper == "select" and len(positional) == 1 and not isinstance(positional[0], str):
+            names = ("options",)  # select(["a", "b"]): the title is the field's name
         given = dict(zip(names, positional, strict=False)) | keywords
         allowed = _HELPER_KEYWORDS["link" if helper in ("link", "links", "part", "parts") else helper]
         unknown = set(given) - allowed - set(names)
-        missing = [n for n in names if n not in given]
+        # A title may be left out; what a helper cannot do without is the rest.
+        missing = [n for n in {"select": ("options",), "total": ("sum",)}.get(helper, ()) if n not in given]
         if unknown or missing:
             problem = f"does not take {', '.join(sorted(unknown))}" if unknown else f"needs {', '.join(missing)}"
             self.fail(call, f"{where}: {helper}() {problem}")
+        if name in ENVELOPE and given.get("slug") is None:
+            self.fail(stmt, f"{where}: every record has an id and a name already; give this field another name")
+        if helper != "total" and given.get("title") is None:
+            given["title"] = default_title(name)
+        if helper == "timeseries":
+            if self.alternatives(stmt.annotation) != ["TimeSeries"]:
+                self.fail(stmt, f"{where}: timeseries() is annotated TimeSeries")
+            return "series", {
+                "name": given.get("slug") or name,
+                "title": given["title"],
+                "unit": given.get("unit"),
+                "description": given.get("description"),
+            }
 
         if helper == "total":
             return "total", {"name": name, "sum": given["sum"]}
@@ -541,67 +652,137 @@ class _Reader:
 
     # -- the file
 
+    def decorator(self, node: ast.ClassDef) -> ast.expr | None:
+        """The ``record_type`` on a class, used bare or called, if it has one."""
+        for d in node.decorator_list:
+            if self.helper(d.func if isinstance(d, ast.Call) else d) == "record_type":
+                return d
+        return None
+
+    def base(self, node: ast.ClassDef) -> dict[str, Any] | None:
+        """The standard type a class extends, as the catalogue it was read with knows it."""
+        bases = [b for b in node.bases if not (isinstance(b, ast.Name) and self.helper(b) == "Record")]
+        if not bases:
+            return None
+        if len(bases) > 1 or node.keywords:
+            self.fail(node, f"{node.name}: a record type extends one standard type at most")
+        spelled = bases[0]
+        if isinstance(spelled, ast.Attribute) and isinstance(spelled.value, ast.Name):
+            module, name = self.imported.get(spelled.value.id, (None, None))[0], spelled.attr
+        elif isinstance(spelled, ast.Name):
+            module, name = self.imported.get(spelled.id, (None, None))
+        else:
+            module, name = None, None
+        said = ast.unparse(spelled)
+        if module is None or name is None:
+            self.fail(node, f"{node.name}: {said} is not a type this file imports")
+        found = self.standard(module, name) if self.standard is not None else None
+        if found is None:
+            self.fail(node, f"{node.name}: {said} ({module}.{name}) is not a standard type known here")
+        return found
+
     def model(self) -> list[dict[str, Any]]:
-        declared: list[tuple[ast.ClassDef, dict[str, Any]]] = []
+        declared: list[tuple[ast.ClassDef, dict[str, Any], dict[str, Any] | None]] = []
         for node in self.tree.body:
             if not isinstance(node, ast.ClassDef):
                 continue
-            calls = [d for d in node.decorator_list if isinstance(d, ast.Call) and self.helper(d.func) == "record_type"]
-            if not calls:
+            decorator = self.decorator(node)
+            if decorator is None:
                 continue
-            positional, keywords = self.arguments(calls[0], f"{node.name}: record_type()")
+            positional: list[Any] = []
+            keywords: dict[str, Any] = {}
+            if isinstance(decorator, ast.Call):
+                positional, keywords = self.arguments(decorator, f"{node.name}: record_type()")
             unknown = set(keywords) - _TYPE_KEYWORDS - {"slug"}
             if len(positional) > 1 or unknown:
-                self.fail(calls[0], f"{node.name}: record_type() takes the slug and keywords, not {sorted(unknown)}")
-            slug = positional[0] if positional else keywords.get("slug")
-            if not isinstance(slug, str) or "singular" not in keywords or "plural" not in keywords:
-                self.fail(calls[0], f"{node.name}: record_type() needs the slug, singular and plural")
+                self.fail(decorator, f"{node.name}: record_type() takes the slug and keywords, not {sorted(unknown)}")
+            extended = self.base(node)
+            # What the type is called follows from what it extends, else from the class name.
+            slug, singular, plural = (
+                (extended["name"], extended["singular"], extended["plural"])
+                if extended is not None
+                else default_names(node.name)
+            )
+            slug = positional[0] if positional else keywords.get("slug", slug)
+            if not isinstance(slug, str):
+                self.fail(decorator, f"{node.name}: the slug is text")
             standard = keywords.get("standard")
+            inherited = extended or {}
             declared.append(
                 (
                     node,
                     {
                         "name": slug,
-                        "singular": keywords["singular"],
-                        "plural": keywords["plural"],
-                        "description": keywords.get("description"),
-                        "icon": keywords.get("icon"),
+                        "singular": keywords.get("singular", singular),
+                        "plural": keywords.get("plural", plural),
+                        "description": keywords.get("description", inherited.get("description")),
+                        "icon": keywords.get("icon", inherited.get("icon")),
                         "kind": "standard" if standard else "custom",
                         "template": standard,
                         "template_version": keywords.get("template_version"),
                         "active": keywords.get("active", True),
                     },
+                    extended,
                 )
             )
-        slugs = {node.name: head["name"] for node, head in declared}
+        slugs = {node.name: head["name"] for node, head, _ in declared}
         model = []
-        for node, head in declared:
-            attributes, stats = [], []
+        for node, head, extended in declared:
+            inherited = extended or {}
+            attributes = [dict(a) for a in inherited.get("attributes", [])]
+            stats = [dict(s) for s in inherited.get("stats", [])]
+            series = [dict(s) for s in inherited.get("series", [])]
+            fixed = {a["slug"] for a in attributes} | {s["name"] for s in stats} | {s["name"] for s in series}
             for stmt in node.body:
                 if isinstance(stmt, ast.Pass) or (
                     isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)  # a docstring
                 ):
                     continue
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue  # what a record can do is the class's own business, not the model's
                 if not isinstance(stmt, ast.AnnAssign) or stmt.value is None:
-                    self.fail(stmt, f"{node.name}: a record type holds fields only, each `name: type = helper(...)`")
+                    self.fail(
+                        stmt,
+                        f"{node.name}: a record type holds fields, each `name: type = helper(...)`, and methods",
+                    )
                 kind, read = self.attribute(node.name, stmt, slugs)
-                (stats if kind == "total" else attributes).append(read)
-            model.append({**head, "attributes": attributes, "stats": stats})
+                said = read["slug"] if kind == "attribute" else read["name"]
+                if said in fixed:
+                    self.fail(
+                        stmt,
+                        f"{node.name}.{said}: {inherited['singular']} already has this; an extension adds "
+                        "fields, it does not change the standard ones",
+                    )
+                {"total": stats, "series": series}.get(kind, attributes).append(read)
+            entry = {**head, "attributes": attributes, "stats": stats}
+            if series:
+                # Only where a type declares some: a store that keeps none has the same model as before.
+                entry["series"] = series
+            model.append(entry)
         return model
 
 
-def load_model_source(source: str, *, filename: str = "datamodel.py") -> list[dict[str, Any]]:
+# A catalogue of standard types: given the module and the name a class extends, the
+# type as a model holds it (name, singular, plural, attributes, stats, series), or None.
+StandardTypes = typing.Callable[[str, str], "dict[str, Any] | None"]
+
+
+def load_model_source(
+    source: str, *, filename: str = "datamodel.py", standard: StandardTypes | None = None
+) -> list[dict[str, Any]]:
     """Read a model file's text: the record types it declares, as the model's JSON, in file order.
 
     The text is parsed, not run, so it is safe to read a file that came from somewhere else.
+    ``standard`` is the catalogue a class that extends a standard type is looked up in
+    (``class WindTurbine(edm.WindTurbine)``); without one, a file cannot extend anything.
     """
-    return _Reader(source, filename).model()
+    return _Reader(source, filename, standard).model()
 
 
-def load_model(path: str | Path) -> list[dict[str, Any]]:
+def load_model(path: str | Path, *, standard: StandardTypes | None = None) -> list[dict[str, Any]]:
     """Read a model file: the record types it declares, as the model's JSON, in file order."""
     path = Path(path)
-    return load_model_source(path.read_text(encoding="utf-8"), filename=str(path))
+    return load_model_source(path.read_text(encoding="utf-8"), filename=str(path), standard=standard)
 
 
 # ---- Writing a model file ----------------------------------------------------------------------------------------
@@ -646,6 +827,7 @@ class _Literal(str):
 
 
 _OFF = _Literal("False")
+_NONE = _Literal("None")
 
 
 def _text(value: Any) -> str:
@@ -670,8 +852,10 @@ def _call(prefix: str, helper: str, *positional: Any, **keywords: Any) -> str:
 
     On one line when it fits, else one argument to a line, as a formatter would leave it.
     """
-    args = [_text(p) for p in positional]
+    args = [_text(p) for p in positional if p is not None]
     args += [f"{k}={_text(v)}" for k, v in keywords.items() if v is not None and v is not False]
+    if not args and prefix == "@":
+        return f"@{helper}"
     line = f"{prefix}{helper}({', '.join(args)})"
     if len(line) <= _LINE:
         return line
@@ -700,7 +884,8 @@ def render_model(model: list[dict[str, Any]], *, workspace: str | None = None) -
     blocks = []
     for t in model:
         lines = []
-        names: set[str] = set()
+        # A record's own id and name are taken: a field of that slug gets another Python name.
+        names: set[str] = set(ENVELOPE)
 
         def attr_name(slug: str, names: set[str] = names) -> tuple[str, str | None]:
             """A Python name for a slug, and the slug itself when the name had to differ."""
@@ -714,6 +899,8 @@ def render_model(model: list[dict[str, Any]], *, workspace: str | None = None) -
 
         for a in t["attributes"]:
             name, slug = attr_name(a["slug"])
+            # Said only where it is not what the name gives.
+            title = a["title"] if a["title"] != default_title(name) else None
             shared = {
                 "fallback": a.get("fallback"),
                 "description": a["description"],
@@ -733,7 +920,7 @@ def render_model(model: list[dict[str, Any]], *, workspace: str | None = None) -
                     annotation = f"list[{annotation}]"
                 elif not a["required"]:
                     annotation += " | None"
-                call = (helper, (a["title"],), {**shared, "targets": spelled})
+                call = (helper, (title,), {**shared, "targets": spelled})
             elif kind == "between":
                 helper = "between"
                 if a["ends"]:
@@ -746,7 +933,7 @@ def render_model(model: list[dict[str, Any]], *, workspace: str | None = None) -
                 annotation = f"tuple[{', '.join(sides)}]"
                 keywords = {"directed": a["directed"], "ends": ends, **shared, "targets": spelled}
                 keywords.pop("fallback")
-                call = (helper, (a["title"],), keywords)
+                call = (helper, (title,), keywords)
             elif kind in _ANNOTATION:
                 helper = "select" if kind == "select" else "field"
                 annotation = _ANNOTATION[kind] + ("" if a["required"] else " | None")
@@ -755,10 +942,10 @@ def render_model(model: list[dict[str, Any]], *, workspace: str | None = None) -
                 if kind == "geometry":
                     used.add("Geometry")
                 if kind == "select":
-                    positional: tuple[Any, ...] = (a["title"], a["options"])
+                    positional: tuple[Any, ...] = (title, a["options"] if a["options"] is not None else _NONE)
                     said = {"colours": a.get("colours")}
                 else:
-                    positional = (a["title"],)
+                    positional = (title,)
                     said = {k: a.get(k) for k in _NUMBER_KEYWORDS}
                 call = (helper, positional, {**said, **shared, "inherit": a["inherit"]})
             else:
@@ -773,20 +960,35 @@ def render_model(model: list[dict[str, Any]], *, workspace: str | None = None) -
                         used.add(name_used)
                 annotation += "" if a["required"] else " | None"
                 said = {k: a.get(k) for k in (*_NUMBER_KEYWORDS, *_KIND_KEYWORDS)}
-                call = (helper, (a["title"],), {"type": kind, **said, **shared, "inherit": a["inherit"]})
+                call = (helper, (title,), {"type": kind, **said, **shared, "inherit": a["inherit"]})
             used.add(helper)
             lines.append(_call(f"    {name}: {annotation} = ", call[0], *call[1], **call[2]))
         for s in t["stats"]:
             name, _ = attr_name(s["name"])
             used.add("total")
             lines.append(_call(f"    {name}: float = ", "total", s["sum"]))
+        for series in t.get("series", ()):
+            name, slug = attr_name(series["name"])
+            used.update(("TimeSeries", "timeseries"))
+            title = series["title"] if series["title"] != default_title(name) else None
+            lines.append(
+                _call(
+                    f"    {name}: TimeSeries = ",
+                    "timeseries",
+                    title,
+                    unit=series.get("unit"),
+                    description=series.get("description"),
+                    slug=slug,
+                )
+            )
 
+        default_slug, default_singular, default_plural = default_names(class_of[t["name"]])
         decorator = _call(
             "@",
             "record_type",
-            t["name"],
-            singular=t["singular"],
-            plural=t["plural"],
+            t["name"] if t["name"] != default_slug else None,
+            singular=t["singular"] if t["singular"] != default_singular else None,
+            plural=t["plural"] if t["plural"] != default_plural else None,
             icon=t["icon"],
             description=t["description"],
             standard=t["template"],
@@ -882,6 +1084,14 @@ def diff_models(wanted: list[dict[str, Any]], live: list[dict[str, Any]]) -> lis
             elif expr != old_stats[name]:
                 lines.append(f"~ {slug}.{name}: total of {old_stats[name]} -> {expr}")
         lines += [f"- {slug}.{name}: total removed" for name in old_stats if name not in new_stats]
+        old_series = {x["name"]: x for x in old.get("series", ())}
+        new_series = {x["name"]: x for x in t.get("series", ())}
+        for name, x in new_series.items():
+            if name not in old_series:
+                lines.append(f"+ {slug}.{name}: time series" + (f" in {x['unit']}" if x.get("unit") else ""))
+            elif x != old_series[name]:
+                lines.append(f"~ {slug}.{name}: time series changed")
+        lines += [f"- {slug}.{name}: time series no longer expected" for name in old_series if name not in new_series]
     for slug, t in have.items():
         if slug not in want:
             lines.append(f"- type {slug} ({t['plural']}): not in the file")

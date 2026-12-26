@@ -151,12 +151,12 @@ def test_the_file_reads_as_plain_dataclasses() -> None:
     assert "class WindFarm:" in text
     assert "class PVSystem:" in text  # an acronym keeps its capitals
     assert '    capacity_mw: float | None = field("Capacity (MW)")' in text
-    assert '    turbines: list[WindTurbine] = parts("Turbines")' in text
-    assert '    operator: Record | None = link("Operator", targets=["companies"])' in text  # a type outside the file
-    assert '    neighbours: list[Record] = links("Neighbours")' in text
+    assert "    turbines: list[WindTurbine] = parts()" in text  # a title that is the name is not written
+    assert '    operator: Record | None = link(targets=["companies"])' in text  # a type outside the file
+    assert "    neighbours: list[Record] = links()" in text
     assert '    field_class: str = select("Class", ["onshore", "offshore"], slug="class")' in text  # a keyword
-    assert '    last_seen: datetime | None = field("Last seen", slug="last-seen")' in text
-    assert '    ends: tuple[Site, WindFarm] = between("Ends", directed=True, ends=("From", "To"))' in text
+    assert '    last_seen: datetime | None = field(slug="last-seen")' in text
+    assert '    ends: tuple[Site, WindFarm] = between(directed=True, ends=("From", "To"))' in text
     assert '    total_capacity_kw: float = total("assets.capacity_kw")' in text
     assert "from datetime import date, datetime" in text
     assert all(len(line) <= 120 or '"' in line for line in text.splitlines())
@@ -317,9 +317,10 @@ def measured_model() -> list[dict[str, Any]]:
 def test_units_roles_and_named_kinds_survive_the_round_trip() -> None:
     code = render_model(measured_model())
     assert 'capacity_kw: float = field("Capacity (kW)", unit="kW", quantity="power_capacity")' in code
-    assert 'latitude: float | None = field("Latitude", role="latitude")' in code
-    assert 'price: Money | None = field("Price", type="money", currency="EUR")' in code
-    assert 'score: float | None = field("Score", type="formula", expression="capacity_kw * 2", result="number")' in code
+    assert 'latitude: float | None = field(role="latitude")' in code
+    assert 'price: Money | None = field(type="money", currency="EUR")' in code
+    assert 'score: float | None = field(type="formula", expression="capacity_kw * 2", result="number")' in code
+    assert 'kind: str | None = select(["on", "off"], colours={"on": "blue"})' in code
     assert "from entitydb.datamodel import Money, Record, field, record_type, select" in code
     assert load_model_source(code) == measured_model()
     assert render_model(load_model_source(code)) == code
@@ -351,3 +352,169 @@ def test_a_declared_unit_shows_in_the_diff() -> None:
 def test_a_file_written_for_the_toolkit_still_reads() -> None:
     old = render_model(measured_model()).replace("from entitydb.datamodel import", "from rebase.datamodel import")
     assert load_model_source(old) == measured_model()
+
+
+# ---- Names that follow from the Python names, and what else a class may hold ---------------------------------------
+
+HEAD = "from entitydb.datamodel import TimeSeries, field, parts, record_type, select, timeseries, total\n\n\n"
+
+
+def test_a_type_and_its_fields_are_named_once() -> None:
+    source = HEAD + (
+        "@record_type\n"
+        "class WindTurbine:\n"
+        '    hub_height: float | None = field(unit="m")\n'
+        '    state: str | None = select(["planned", "running"])\n'
+        "\n\n"
+        '@record_type(icon="🌬️")\n'
+        "class PVSystem:\n"
+        "    turbines: list[WindTurbine] = parts()\n"
+    )
+    turbine, pv = load_model_source(source)
+    assert (turbine["name"], turbine["singular"], turbine["plural"]) == (
+        "wind-turbines",
+        "Wind turbine",
+        "Wind turbines",
+    )
+    assert (pv["name"], pv["singular"], pv["plural"], pv["icon"]) == ("pv-systems", "PV system", "PV systems", "🌬️")
+    assert [(a["slug"], a["title"]) for a in turbine["attributes"]] == [
+        ("hub_height", "Hub height"),
+        ("state", "State"),
+    ]
+    assert pv["attributes"][0]["targets"] == ["wind-turbines"]
+    # And written back the same way: nothing that follows from a name is spelled out.
+    code = render_model([turbine, pv])
+    assert "@record_type\nclass WindTurbine:" in code
+    assert '@record_type(icon="🌬️")\nclass PVSystem:' in code
+    assert load_model_source(code) == [turbine, pv]
+
+
+def test_a_name_that_differs_is_written_out() -> None:
+    kept = [record_type("farms", "Wind farm", "Wind parks", [attribute("mw", "Capacity (MW)", "number")])]
+    code = render_model(kept)
+    assert '@record_type("farms", plural="Wind parks")\nclass WindFarm:' in code
+    assert 'mw: float | None = field("Capacity (MW)")' in code
+    assert load_model_source(code) == kept
+
+
+def test_every_record_has_an_id_and_a_name(tmp_path: Path) -> None:
+    source = HEAD + "@record_type\nclass Mast:\n    height: float | None = field()\n"
+    namespace: dict[str, Any] = {}
+    exec(compile(source, "model.py", "exec"), namespace)  # noqa: S102 - our own text
+    mast = namespace["Mast"](name="M1", height=80.0)
+    assert (mast.id, mast.name, mast.height) == (None, "M1", 80.0)
+    # A field cannot take either name; one that a store calls so is given another.
+    clash = HEAD + "@record_type\nclass Mast:\n    name: str | None = field()\n"
+    with pytest.raises(DataModelError, match="every record has an id and a name already"):
+        load_model_source(clash)
+    stored = [record_type("masts", "Mast", "Masts", [attribute("name", "Label", "text")])]
+    code = render_model(stored)
+    assert 'field_name: str | None = field("Label", slug="name")' in code
+    assert load_model_source(code) == stored
+
+
+def test_a_class_may_have_methods_and_they_are_not_the_model() -> None:
+    source = HEAD + (
+        "@record_type\n"
+        "class Mast:\n"
+        "    height: float | None = field()\n"
+        "\n"
+        "    def doubled(self) -> float:\n"
+        "        return (self.height or 0) * 2\n"
+        "\n"
+        "    @property\n"
+        "    def tall(self) -> bool:\n"
+        "        return (self.height or 0) > 50\n"
+    )
+    (mast,) = load_model_source(source)
+    assert [a["slug"] for a in mast["attributes"]] == ["height"]
+    namespace: dict[str, Any] = {}
+    exec(compile(source, "model.py", "exec"), namespace)  # noqa: S102 - our own text
+    assert namespace["Mast"](height=60.0).doubled() == 120.0 and namespace["Mast"](height=60.0).tall
+    stray = HEAD + "@record_type\nclass Mast:\n    LIMIT = 3\n"
+    with pytest.raises(DataModelError, match="holds fields"):
+        load_model_source(stray)
+
+
+def test_a_type_says_the_time_series_its_records_are_expected_to_have() -> None:
+    source = HEAD + (
+        "@record_type\n"
+        "class WindFarm:\n"
+        '    capacity: float | None = field(unit="MW")\n'
+        '    power: TimeSeries = timeseries(unit="MW")\n'
+        '    wind: TimeSeries = timeseries("Wind speed", unit="m/s", description="At hub height")\n'
+    )
+    (farm,) = load_model_source(source)
+    assert farm["series"] == [
+        {"name": "power", "title": "Power", "unit": "MW", "description": None},
+        {"name": "wind", "title": "Wind speed", "unit": "m/s", "description": "At hub height"},
+    ]
+    code = render_model([farm])
+    assert '    power: TimeSeries = timeseries(unit="MW")' in code
+    assert load_model_source(code) == [farm]
+    # A type that expects none says nothing, so a store that keeps none has the model it had.
+    assert "series" not in load_model_source(HEAD + "@record_type\nclass Mast:\n    pass\n")[0]
+    without = [{k: v for k, v in farm.items() if k != "series"}]
+    assert diff_models([farm], without) == [
+        "+ wind-farms.power: time series in MW",
+        "+ wind-farms.wind: time series in m/s",
+    ]
+    assert diff_models(without, [farm]) == [
+        "- wind-farms.power: time series no longer expected",
+        "- wind-farms.wind: time series no longer expected",
+    ]
+
+
+def test_the_time_series_class_is_timedatamodels_own() -> None:
+    import timedatamodel
+    from entitydb import datamodel
+
+    assert datamodel.TimeSeries is timedatamodel.TimeSeries
+
+
+def catalogue(module: str, name: str) -> dict[str, Any] | None:
+    """Standard types as a catalogue would hand them out."""
+    if (module, name) != ("energydatamodel", "WindTurbine"):
+        return None
+    return record_type(
+        "wind-turbines",
+        "Wind turbine",
+        "Wind turbines",
+        [attribute("capacity", "Capacity", "number", unit="MW"), attribute("hub_height", "Hub height", "number")],
+        icon="lucide:wind",
+    )
+
+
+EXTENDS = (
+    "import energydatamodel as edm\n"
+    "from entitydb.datamodel import field, record_type\n\n\n"
+    "@record_type\n"
+    "class Turbine(edm.WindTurbine):\n"
+    "    owner_code: str | None = field()\n"
+)
+
+
+def test_a_type_extends_a_standard_one_and_adds_to_it() -> None:
+    (turbine,) = load_model_source(EXTENDS, standard=catalogue)
+    # It is the standard type under the standard's own names, with one field more.
+    assert (turbine["name"], turbine["singular"], turbine["icon"]) == ("wind-turbines", "Wind turbine", "lucide:wind")
+    assert [a["slug"] for a in turbine["attributes"]] == ["capacity", "hub_height", "owner_code"]
+    named = EXTENDS.replace("import energydatamodel as edm", "from energydatamodel import WindTurbine as Std")
+    assert load_model_source(named.replace("(edm.WindTurbine)", "(Std)"), standard=catalogue) == [turbine]
+
+
+def test_an_extension_cannot_change_what_the_standard_type_has() -> None:
+    changed = EXTENDS + '    capacity: float | None = field(unit="kW")\n'
+    with pytest.raises(DataModelError, match="an extension adds fields, it does not change the standard ones"):
+        load_model_source(changed, standard=catalogue)
+
+
+def test_a_base_that_is_not_a_standard_type_is_refused() -> None:
+    with pytest.raises(DataModelError, match="is not a standard type known here"):
+        load_model_source(EXTENDS)  # no catalogue to look it up in
+    unknown = EXTENDS.replace("edm.WindTurbine", "edm.Reactor")
+    with pytest.raises(DataModelError, match=r"edm.Reactor \(energydatamodel.Reactor\) is not a standard type"):
+        load_model_source(unknown, standard=catalogue)
+    local = EXTENDS.replace("(edm.WindTurbine)", "(Base)")
+    with pytest.raises(DataModelError, match="is not a type this file imports"):
+        load_model_source(local, standard=catalogue)
