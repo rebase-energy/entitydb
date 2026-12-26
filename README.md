@@ -17,7 +17,7 @@ EntityDB attaches no meaning to a type. `"wind-turbine"`, `"customer"` and `"met
 ```python
 import entitydb
 
-async with entitydb.AsyncClient() as client:      # reads TIMEDB_PG_DSN / TIMEDB_CH_URL
+async with entitydb.AsyncClient() as client:  # reads TIMEDB_PG_DSN / TIMEDB_CH_URL
     await client.create()
     site = await client.create_node(node_type="site", name="Offshore-1", parent=None, data={"country": "NO"})
     await client.create_node(node_type="turbine", name="T01", parent=site, data={"capacity": 3.5})
@@ -34,7 +34,7 @@ Two ways for one record to group others are built in:
 A data model gives the rows a typed face: classes for the types, and trees of objects that persist in one call. A model is registered once per process:
 
 ```python
-entitydb.register_object_model(model)   # anything implementing entitydb.ObjectModel
+entitydb.register_object_model(model)  # anything implementing entitydb.ObjectModel
 ```
 
 From then on `register_tree`, `get_tree`, `query_nodes`, `NodeScope.get` and the other typed entry points work through it. Without a model they raise `ConfigurationError`, and the raw methods are unaffected. `entitydb.extension` holds what a model builds its persistence on.

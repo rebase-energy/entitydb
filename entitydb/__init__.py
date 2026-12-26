@@ -47,7 +47,7 @@ from entitydb.errors import (  # noqa: E402
 )
 from entitydb.objects import ObjectModel, register_object_model, registered_object_model  # noqa: E402
 from entitydb.scope import EdgeScope, NodeScope  # noqa: E402
-from entitydb.units import IncompatibleUnitError  # noqa: E402
+from entitydb.units import IncompatibleUnitError, UnknownUnitError  # noqa: E402
 
 __all__ = [
     # Client
@@ -84,6 +84,7 @@ __all__ = [
     "UnknownElementTypeError",
     "ConfigurationError",
     "IncompatibleUnitError",
+    "UnknownUnitError",
     # Membership
     "MEMBERSHIP_EDGE_TYPE",
     "DEFAULT_MEMBERSHIP_NAME",
