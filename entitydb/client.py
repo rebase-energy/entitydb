@@ -28,6 +28,7 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
@@ -1149,6 +1150,63 @@ class AsyncClient:
             except psycopg.errors.UniqueViolation as exc:
                 await conn.rollback()
                 raise AlreadyExistsError("a series with that type and name already exists on this owner") from exc
+            return count
+
+    async def rename_data_keys_raw(
+        self,
+        renames: list[tuple[str, str, float | None]],
+        *,
+        node_type: str | list[str] | None = None,
+        edge_type: str | list[str] | None = None,
+    ) -> int:
+        """Move a value in every row's ``data`` from one key to another, for the
+        nodes of ``node_type`` or the edges of ``edge_type``, all in one transaction.
+
+        Each rename is ``(old key, new key, factor)``. With a factor a number is
+        multiplied by it on the way (a value kept in kW moving to a key kept in
+        MW); anything that is not a number moves as it is. Only rows that have
+        the old key are touched, so running it again changes nothing. Returns
+        the number of row updates."""
+        if (node_type is None) == (edge_type is None):
+            raise ValidationError("give node_type or edge_type, one of them")
+        table, column, types = (
+            ("node", "node_type", node_type) if node_type is not None else ("edge", "edge_type", edge_type)
+        )
+        wanted = [types] if isinstance(types, str) else list(types or [])
+        scope = " AND namespace = %s" if self._namespace is not None else ""
+        async with self._conn() as conn:
+            count = 0
+            for old, new, factor in renames:
+                if not old or not new or old == new:
+                    raise ValidationError("a rename is from one key to a different one")
+                params: list[Any] = [
+                    old,
+                    new,
+                    factor is not None,
+                    old,
+                    old,
+                    None if factor is None else Decimal(repr(float(factor))),
+                    old,
+                    wanted,
+                    old,
+                ]
+                if self._namespace is not None:
+                    params.append(self._namespace)
+                cur = await conn.execute(
+                    f"""
+                    UPDATE {P}{table}
+                    SET data = (data - %s::text) || jsonb_build_object(
+                            %s::text,
+                            CASE WHEN %s::boolean AND jsonb_typeof(data->%s::text) = 'number'
+                                 THEN to_jsonb((data->>%s::text)::numeric * %s::numeric)
+                                 ELSE data->%s::text END),
+                        updated_at = now()
+                    WHERE {column} = ANY(%s) AND data ? %s::text{scope}
+                    """,
+                    params,
+                )
+                count += cur.rowcount
+            await conn.commit()
             return count
 
     async def set_series_tags_raw(self, changes: list[tuple[int, dict[str, Any]]]) -> int:
