@@ -68,7 +68,11 @@ from typing import Any
 # The module a model file imports its helpers from, and the name it had while the
 # format lived in the Rebase Toolkit: files written then still read.
 MODULE = "entitydb.datamodel"
-_MODULES = (MODULE, "rebase.datamodel")
+# `rebase` is where a program that uses the Rebase Toolkit finds the same helpers.
+_MODULES = (MODULE, "rebase.datamodel", "rebase")
+# The name a model file says the versions of its standard types under:
+# `STANDARD = {"energydatamodel": "0.13"}`.
+PIN = "STANDARD"
 _SPEC = "entitydb"
 _TYPE = "__entitydb_type__"
 
@@ -213,6 +217,7 @@ def field(
     locked: bool = False,
     inherit: bool = False,
     slug: str | None = None,
+    was: str | None = None,
 ) -> Any:
     """A value: text, a number, a yes/no, a date, a time or a geometry, by its annotation.
 
@@ -224,7 +229,10 @@ def field(
     ``fallback``: the field shown in this one's place where it is empty.
     ``inherit``: a part with no value of its own shows its owner's under the same slug.
     ``slug`` is only needed when the slug is not a Python name.
+    ``was`` is the slug the field had before it was renamed: its values are kept
+    and move with it, where dropping one field and adding another would lose them.
     """
+    del was  # what the field was called is the reader's to act on, not the class's
     return _declare(
         "value",
         title,
@@ -257,9 +265,11 @@ def select(
     locked: bool = False,
     inherit: bool = False,
     slug: str | None = None,
+    was: str | None = None,
 ) -> Any:
     """One of a fixed list of options: ``select(["a", "b"])``, or ``select("Title", ["a", "b"])``
     when the title is not the field's name. ``colours`` gives an option the colour it is shown in."""
+    del was
     if len(said) == 2:
         title, options = said
     elif len(said) == 1:
@@ -395,8 +405,18 @@ _KIND_KEYWORDS = ("currency", "options", "colours", "targets", "via", "expressio
 _HELPERS = ("field", "select", "link", "links", "part", "parts", "between", "total", "timeseries")
 _HELPER_POSITIONAL = {"select": ("title", "options"), "total": ("sum",)}
 _HELPER_KEYWORDS = {
-    "field": {"type", *_NUMBER_KEYWORDS, *_KIND_KEYWORDS, "fallback", "description", "locked", "inherit", "slug"},
-    "select": {"title", "options", "colours", "fallback", "description", "locked", "inherit", "slug"},
+    "field": {
+        "type",
+        *_NUMBER_KEYWORDS,
+        *_KIND_KEYWORDS,
+        "fallback",
+        "description",
+        "locked",
+        "inherit",
+        "slug",
+        "was",
+    },
+    "select": {"title", "options", "colours", "fallback", "description", "locked", "inherit", "slug", "was"},
     "link": {"fallback", "description", "locked", "targets", "slug"},
     "between": {"directed", "ends", "description", "locked", "targets", "slug"},
     "total": set(),
@@ -437,11 +457,23 @@ def _attribute(**given: Any) -> dict[str, Any]:
 class _Reader:
     """One model file being read: its source, and where in it a complaint points."""
 
-    def __init__(self, source: str, filename: str, standard: StandardTypes | None = None) -> None:
+    def __init__(
+        self,
+        source: str,
+        filename: str,
+        standard: StandardTypes | None = None,
+        versions: dict[str, str] | None = None,
+    ) -> None:
         self.filename = filename
         self.standard = standard
+        self.versions = versions
         # Every other name the file imports, as (module, name): where a base class comes from.
         self.imported: dict[str, tuple[str, str | None]] = {}
+        # type slug -> {the field's slug now: the slug it had}, for every field that says `was=`.
+        self.renames: dict[str, dict[str, str]] = {}
+        # The versions of its standard types the file says it was written against.
+        self.pins: dict[str, str] = {}
+        self._was: str | None = None
         try:
             self.tree = ast.parse(source, filename=filename)
         except SyntaxError as exc:
@@ -453,6 +485,13 @@ class _Reader:
             if isinstance(node, ast.ImportFrom) and node.module in _MODULES:
                 for alias in node.names:
                     self.helpers[alias.asname or alias.name] = alias.name
+            elif isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == [PIN]:
+                pins = self.literal(node.value, PIN)
+                if not isinstance(pins, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in pins.items()
+                ):
+                    self.fail(node, f'{PIN} names a version for each package: {PIN} = {{"energydatamodel": "0.13"}}')
+                self.pins = pins
             elif isinstance(node, ast.ImportFrom) and node.module:
                 for alias in node.names:
                     self.imported[alias.asname or alias.name] = (node.module, alias.name)
@@ -562,6 +601,9 @@ class _Reader:
         if unknown or missing:
             problem = f"does not take {', '.join(sorted(unknown))}" if unknown else f"needs {', '.join(missing)}"
             self.fail(call, f"{where}: {helper}() {problem}")
+        self._was = given.pop("was", None)
+        if self._was is not None and not isinstance(self._was, str):
+            self.fail(call, f"{where}: was= is the slug the field had")
         if name in ENVELOPE and given.get("slug") is None:
             self.fail(stmt, f"{where}: every record has an id and a name already; give this field another name")
         if helper != "total" and given.get("title") is None:
@@ -699,6 +741,23 @@ class _Reader:
         found = self.standard(module, name) if self.standard is not None else None
         if found is None:
             self.fail(node, f"{node.name}: {said} ({module}.{name}) is not a standard type known here")
+        # A standard type is whatever its package says it is at one version: the file names that
+        # version, so a later release never changes a model nobody touched.
+        package = module.split(".")[0]
+        pinned, here = self.pins.get(package), (self.versions or {}).get(package)
+        if pinned is None:
+            example = _minor(here) if here else "0.13"
+            self.fail(
+                node,
+                f"{node.name}: say which version of {package} the file is written against: "
+                f'{PIN} = {{"{package}": "{example}"}}',
+            )
+        if here is not None and _minor(pinned) != _minor(here):
+            self.fail(
+                node,
+                f"{node.name}: the file is written against {package} {pinned} and {here} is the one here; "
+                f"change {PIN} to {_minor(here)!r} to take its standard types as they are now",
+            )
         return found
 
     def model(self) -> list[dict[str, Any]]:
@@ -773,6 +832,8 @@ class _Reader:
                         f"{node.name}.{said}: {inherited['singular']} already has this; an extension adds "
                         "fields, it does not change the standard ones",
                     )
+                if self._was is not None and kind == "attribute" and self._was != said:
+                    self.renames.setdefault(head["name"], {})[said] = self._was
                 {"total": stats, "series": series}.get(kind, attributes).append(read)
             entry = {**head, "attributes": attributes, "stats": stats}
             if series:
@@ -787,8 +848,46 @@ class _Reader:
 StandardTypes = typing.Callable[[str, str], "dict[str, Any] | None"]
 
 
+def _minor(version: str) -> str:
+    """The part of a version a standard type may change with: "0.13.2" is "0.13"."""
+    return ".".join(version.split(".")[:2])
+
+
+@dataclasses.dataclass
+class ModelFile:
+    """Everything a model file says: the model, and what a model alone cannot hold."""
+
+    model: list[dict[str, Any]]
+    # type slug -> {a field's slug now: the slug it had}: fields the file renames (`was=`).
+    renames: dict[str, dict[str, str]]
+    # package -> the version of its standard types the file is written against.
+    pins: dict[str, str]
+
+
+def read_model_file(
+    source: str,
+    *,
+    filename: str = "datamodel.py",
+    standard: StandardTypes | None = None,
+    versions: dict[str, str] | None = None,
+) -> ModelFile:
+    """Read a model file's text: its model, the fields it renames and the versions it names.
+
+    ``versions`` says which version of each package ``standard`` describes. A file
+    that extends a standard type names the version it was written against
+    (``STANDARD = {"energydatamodel": "0.13"}``), and is refused when that is not
+    the one here: taking a newer release's types is a change the file makes.
+    """
+    reader = _Reader(source, filename, standard, versions)
+    return ModelFile(model=reader.model(), renames=reader.renames, pins=reader.pins)
+
+
 def load_model_source(
-    source: str, *, filename: str = "datamodel.py", standard: StandardTypes | None = None
+    source: str,
+    *,
+    filename: str = "datamodel.py",
+    standard: StandardTypes | None = None,
+    versions: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Read a model file's text: the record types it declares, as the model's JSON, in file order.
 
@@ -796,7 +895,7 @@ def load_model_source(
     ``standard`` is the catalogue a class that extends a standard type is looked up in
     (``class WindTurbine(edm.WindTurbine)``); without one, a file cannot extend anything.
     """
-    return _Reader(source, filename, standard).model()
+    return _Reader(source, filename, standard, versions).model()
 
 
 def load_model(path: str | Path, *, standard: StandardTypes | None = None) -> list[dict[str, Any]]:
@@ -1064,11 +1163,17 @@ _ATTRIBUTE_PROPERTIES = (
 )
 
 
-def diff_models(wanted: list[dict[str, Any]], live: list[dict[str, Any]]) -> list[str]:
+def diff_models(
+    wanted: list[dict[str, Any]],
+    live: list[dict[str, Any]],
+    renames: dict[str, dict[str, str]] | None = None,
+) -> list[str]:
     """What applying ``wanted`` (a file) to ``live`` (the workspace) would change, one line each.
 
     An empty list means the two are the same model. Lines that remove something start
     with ``-``, additions with ``+`` and changes with ``~``, so a removal is easy to spot.
+    ``renames`` (a ``ModelFile``'s) says which fields are the same field under a new
+    slug: such a field is one line that says so, where it would be one dropped and one added.
     """
     lines: list[str] = []
     have = {t["name"]: t for t in live}
@@ -1083,6 +1188,17 @@ def diff_models(wanted: list[dict[str, Any]], live: list[dict[str, Any]]) -> lis
                 lines.append(f"~ type {slug}: {key} {old[key]!r} -> {t[key]!r}")
         before = {a["slug"]: a for a in old["attributes"]}
         after = {a["slug"]: a for a in t["attributes"]}
+        # A rename the workspace has yet to see: the old slug is there, the new one is not.
+        moved = {
+            new: was
+            for new, was in (renames or {}).get(slug, {}).items()
+            if new in after and new not in before and was in before and was not in after
+        }
+        for new, was in moved.items():
+            lines.append(f"~ {slug}.{was} -> {slug}.{new}: renamed, its values kept")
+        # Under its new slug the field stands where it stood, so a rename alone is not a reordering.
+        back = {was: new for new, was in moved.items()}
+        before = {back.get(name, name): a for name, a in before.items()}
         for name, a in after.items():
             if name not in before:
                 lines.append(f"+ {slug}.{name} ({a['type']}, {a['title']!r})")

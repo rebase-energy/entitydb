@@ -487,7 +487,8 @@ def catalogue(module: str, name: str) -> dict[str, Any] | None:
 
 EXTENDS = (
     "import energydatamodel as edm\n"
-    "from entitydb.datamodel import field, record_type\n\n\n"
+    "from entitydb.datamodel import field, record_type\n\n"
+    'STANDARD = {"energydatamodel": "0.13"}\n\n\n'
     "@record_type\n"
     "class Turbine(edm.WindTurbine):\n"
     "    owner_code: str | None = field()\n"
@@ -518,3 +519,69 @@ def test_a_base_that_is_not_a_standard_type_is_refused() -> None:
     local = EXTENDS.replace("(edm.WindTurbine)", "(Base)")
     with pytest.raises(DataModelError, match="is not a type this file imports"):
         load_model_source(local, standard=catalogue)
+
+
+def test_a_file_that_extends_a_standard_type_names_the_version_it_was_written_against() -> None:
+    here = {"energydatamodel": "0.13.4"}
+    assert datamodel_file(EXTENDS, versions=here).pins == {"energydatamodel": "0.13"}
+    unpinned = EXTENDS.replace('STANDARD = {"energydatamodel": "0.13"}\n', "")
+    with pytest.raises(DataModelError, match='STANDARD = {"energydatamodel": "0.13"}'):
+        load_model_source(unpinned, standard=catalogue, versions=here)
+    # A later release is not taken by itself: the file says when it moves to it.
+    later = {"energydatamodel": "0.14.0"}
+    with pytest.raises(DataModelError, match="written against energydatamodel 0.13 and 0.14.0 is the one here"):
+        load_model_source(EXTENDS, standard=catalogue, versions=later)
+    moved = EXTENDS.replace('"0.13"', '"0.14"')
+    assert load_model_source(moved, standard=catalogue, versions=later)[0]["name"] == "wind-turbines"
+    # A file that extends nothing needs no pin.
+    assert datamodel_file(HEAD + "@record_type\nclass Mast:\n    pass\n").pins == {}
+
+
+def datamodel_file(source: str, **given: Any) -> Any:
+    from entitydb.datamodel import read_model_file
+
+    return read_model_file(source, standard=catalogue, **given)
+
+
+RENAMED = HEAD + (
+    "@record_type\n"
+    "class WindTurbine:\n"
+    '    capacity: float | None = field(unit="MW", was="capacity_kw")\n'
+    "    hub_height: float | None = field()\n"
+)
+
+
+def test_a_field_says_what_it_was_called_and_is_not_dropped_and_added() -> None:
+    read = datamodel_file(RENAMED)
+    assert read.renames == {"wind-turbines": {"capacity": "capacity_kw"}}
+    # The model is the end state alone: what a field was called is beside it.
+    assert "was" not in read.model[0]["attributes"][0]
+    live = [
+        record_type(
+            "wind-turbines",
+            "Wind turbine",
+            "Wind turbines",
+            [
+                attribute("capacity_kw", "Capacity kw", "number", unit="kW"),
+                attribute("hub_height", "Hub height", "number"),
+            ],
+        )
+    ]
+    assert diff_models(read.model, live) == [
+        "+ wind-turbines.capacity (number, 'Capacity')",
+        "- wind-turbines.capacity_kw: no longer a field",
+    ]
+    assert diff_models(read.model, live, read.renames) == [
+        "~ wind-turbines.capacity_kw -> wind-turbines.capacity: renamed, its values kept",
+        "~ wind-turbines.capacity: title 'Capacity kw' -> 'Capacity'",
+        "~ wind-turbines.capacity: unit 'kW' -> 'MW'",
+    ]
+    # Once the workspace has the new slug, the note in the file says nothing more.
+    assert diff_models(read.model, read.model, read.renames) == []
+
+
+def test_the_helpers_may_be_imported_from_rebase() -> None:
+    source = (
+        "from rebase import field, record_type\n\n\n@record_type\nclass Mast:\n    height: float | None = field()\n"
+    )
+    assert load_model_source(source)[0]["name"] == "masts"
