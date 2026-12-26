@@ -99,13 +99,26 @@ def _words(class_name: str) -> list[str]:
     return re.findall(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z0-9]+|[A-Z]+", class_name) or [class_name]
 
 
+def _plural(singular: str) -> str:
+    """ "Battery" is "Batteries", "Bus" "Buses"; anything else takes an s. A plural
+    this gets wrong is written out, like any name that is not the default."""
+    lower = singular.lower()
+    if lower.endswith("y") and len(lower) > 1 and lower[-2] not in "aeiou":
+        return f"{singular[:-1]}ies"
+    if lower.endswith(("s", "x", "z", "ch", "sh")):
+        return f"{singular}es"
+    return f"{singular}s"
+
+
 def default_names(class_name: str) -> tuple[str, str, str]:
     """A type's slug, singular and plural from its class name: ``WindTurbine`` is
-    ``wind-turbines``, "Wind turbine" and "Wind turbines"; an acronym keeps its capitals."""
+    ``wind-turbines``, "Wind turbine" and "Wind turbines"; an acronym keeps its capitals
+    in what is read, and the slug is the plural in lower case."""
     words = _words(class_name)
     said = [words[0], *(w if len(w) > 1 and w.isupper() else w.lower() for w in words[1:])]
     singular = " ".join(said)
-    return "-".join(w.lower() for w in words) + "s", singular, f"{singular}s"
+    plural = _plural(singular)
+    return plural.lower().replace(" ", "-"), singular, plural
 
 
 def default_title(name: str) -> str:
@@ -159,7 +172,9 @@ def record_type(
         )
         annotations = dict(cls.__dict__.get("__annotations__", {}))
         for key, annotation in (("name", "str | None"), ("id", "UUID | None")):
-            if key not in annotations and not hasattr(cls, key):
+            # A class that extends one with an id and a name of its own keeps those.
+            given = any(key in getattr(base, "__dataclass_fields__", {}) for base in cls.__mro__[1:])
+            if key not in annotations and not given and not hasattr(cls, key):
                 annotations = {key: annotation, **annotations}
                 setattr(cls, key, None)
         cls.__annotations__ = annotations
@@ -667,8 +682,13 @@ class _Reader:
         if len(bases) > 1 or node.keywords:
             self.fail(node, f"{node.name}: a record type extends one standard type at most")
         spelled = bases[0]
-        if isinstance(spelled, ast.Attribute) and isinstance(spelled.value, ast.Name):
-            module, name = self.imported.get(spelled.value.id, (None, None))[0], spelled.attr
+        if isinstance(spelled, ast.Attribute):
+            # edm.WindTurbine, or edm.wind.WindTurbine: the module it is found in, then its name.
+            inner, path = spelled.value, []
+            while isinstance(inner, ast.Attribute):
+                inner, path = inner.value, [inner.attr, *path]
+            root = self.imported.get(inner.id, (None, None))[0] if isinstance(inner, ast.Name) else None
+            module, name = (".".join([root, *path]) if root else None), spelled.attr
         elif isinstance(spelled, ast.Name):
             module, name = self.imported.get(spelled.id, (None, None))
         else:
